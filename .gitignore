@@ -1,0 +1,23 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Virtual environment
+venv/
+
+# Model dosyaları (çok büyük)
+*.pth
+*.h5
+
+# Temp files
+*.tmp
+*.wav
+*.mp4
+
+# Environment
+.env
+
+# OS
+.DS_Store
+
+*emotion_model_FINAL.pth

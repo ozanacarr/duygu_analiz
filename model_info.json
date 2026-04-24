@@ -1,0 +1,15 @@
+{
+  "architecture": "ResNet50",
+  "num_classes": 7,
+  "classes": [
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7"
+  ],
+  "img_size": 224,
+  "best_accuracy": 79.07
+}
