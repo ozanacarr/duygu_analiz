@@ -14,21 +14,70 @@ import subprocess
 import json
 
 # ======================
+# SAYFA AYARI
+# ======================
+st.set_page_config(
+    page_title="Duygu Tutarlılık Analizi",
+    page_icon="🎭",
+    layout="wide"
+)
+
+# ======================
 # ffmpeg PATH
 # ======================
 FFMPEG_DIR = r"C:\Users\MONSTER\Downloads\ffmpeg-master-latest-win64-gpl-shared\bin"
 os.environ["PATH"] = FFMPEG_DIR + os.pathsep + os.environ.get("PATH", "")
 
 # ======================
+# RAF-DB LABEL MAPPING
+# Klasörler sıralı: 01=surprise, 02=fear, 03=disgust, 04=happy, 05=sad, 06=angry, 07=neutral
+# ======================
+RAFDB_MAP = {
+    "01": "surprise", "02": "fear",    "03": "disgust",
+    "04": "happy",    "05": "sad",     "06": "angry",
+    "07": "neutral",
+    # Alternatif format (model_info.json'da "1","2"... olabilir)
+    "1": "surprise",  "2": "fear",     "3": "disgust",
+    "4": "happy",     "5": "sad",      "6": "angry",
+    "7": "neutral"
+}
+
+# ======================
+# VALENCE / AROUSAL HARİTASI
+# Her duygu için (valence, arousal) — Russell's Circumplex Model
+# valence: -1 (negatif) → +1 (pozitif)
+# arousal: -1 (düşük)   → +1 (yüksek)
+# ======================
+FACE_VA = {
+    "surprise": ( 0.2,  0.8),
+    "fear":     (-0.6,  0.7),
+    "disgust":  (-0.7,  0.3),
+    "happy":    ( 0.8,  0.5),
+    "sad":      (-0.7, -0.5),
+    "angry":    (-0.6,  0.8),
+    "neutral":  ( 0.0,  0.0),
+}
+
+TEXT_VA = {
+    "anger":    (-0.6,  0.8),
+    "disgust":  (-0.7,  0.3),
+    "fear":     (-0.6,  0.7),
+    "joy":      ( 0.8,  0.5),
+    "neutral":  ( 0.0,  0.0),
+    "sadness":  (-0.7, -0.5),
+    "surprise": ( 0.2,  0.8),
+}
+
+# ======================
 # MODEL YÜKLEME
 # ======================
 @st.cache_resource
 def load_models():
-    # --- Yüz modeli (PyTorch ResNet50) ---
     with open("model_info.json", "r") as f:
         model_info = json.load(f)
 
     num_classes = model_info["num_classes"]
+    class_names = [RAFDB_MAP.get(c, c) for c in model_info["classes"]]
 
     face_model = models.resnet50(pretrained=False)
     in_features = face_model.fc.in_features
@@ -48,53 +97,39 @@ def load_models():
     )
     face_model.eval()
 
-    # --- Whisper ---
     whisper_model = whisper.load_model("base")
 
-    # --- Text emotion ---
     text_emotion = pipeline(
         "text-classification",
         model="j-hartmann/emotion-english-distilroberta-base"
     )
 
-    return face_model, model_info["classes"], whisper_model, text_emotion
+    return face_model, class_names, whisper_model, text_emotion
 
 
 # ======================
-# TRANSFORM (inference için)
+# TRANSFORM — eğitimle birebir aynı
+# Eğitimde: Resize(244,244) → RandomCrop(224)
+# Inference: Resize(244,244) → CenterCrop(224)
 # ======================
 face_transform = transforms.Compose([
-    transforms.Resize((224, 224)),
+    transforms.Resize((244, 244)),
+    transforms.CenterCrop(224),
     transforms.ToTensor(),
     transforms.Normalize([0.485, 0.456, 0.406],
                          [0.229, 0.224, 0.225])
 ])
 
 # ======================
-# VALENCE HARİTALARI
-# RAF-DB sınıf sırası: 01=surprise,02=fear,03=disgust,04=happy,05=sad,06=angry,07=neutral
-# model_info.json'daki "classes" listesine göre otomatik eşleşir
-# ======================
-EMOTION_VALENCE = {
-    'surprise': 'neutral',  'fear':    'negative',
-    'disgust':  'negative', 'happy':   'positive',
-    'sad':      'negative', 'angry':   'negative',
-    'neutral':  'neutral'
-}
-
-TEXT_VALENCE = {
-    'anger':   'negative', 'disgust':  'negative',
-    'fear':    'negative', 'joy':      'positive',
-    'neutral': 'neutral',  'sadness':  'negative',
-    'surprise':'neutral'
-}
-
-# ======================
 # YOUTUBE İNDİR
 # ======================
 def download_youtube(url):
     tmp_video = tempfile.mktemp(suffix=".mp4")
-    ydl_opts = {'format': 'best[ext=mp4]/best', 'outtmpl': tmp_video, 'quiet': True}
+    ydl_opts = {
+        'format': 'best[ext=mp4]/best',
+        'outtmpl': tmp_video,
+        'quiet': True
+    }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.download([url])
     if not os.path.exists(tmp_video):
@@ -107,115 +142,222 @@ def download_youtube(url):
 def extract_audio(video_path):
     audio_path = tempfile.mktemp(suffix=".wav")
     ffmpeg_exe = os.path.join(FFMPEG_DIR, "ffmpeg.exe")
-    cmd = [ffmpeg_exe, "-y", "-i", video_path, "-ar", "16000", "-ac", "1", audio_path]
+    cmd = [
+        ffmpeg_exe, "-y", "-i", video_path,
+        "-ar", "16000", "-ac", "1", audio_path
+    ]
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode != 0:
         raise Exception(result.stderr.decode())
     return audio_path
 
 # ======================
-# YÜZ ANALİZİ — PyTorch
+# YÜZ TESPİT + CROP (RAF-DB uyumlu padding)
 # ======================
-def analyze_face(video_path, face_model, class_names):
-    cap = cv2.VideoCapture(video_path)
-    face_cascade = cv2.CascadeClassifier(
-        cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+def detect_and_crop_face(frame, face_cascade):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    faces = face_cascade.detectMultiScale(
+        gray,
+        scaleFactor=1.1,   # 1.3'ten düşürüldü — küçük yüzleri kaçırmıyoruz
+        minNeighbors=4,
+        minSize=(60, 60)
     )
+    crops = []
+    for (x, y, w, h) in faces:
+        # RAF-DB tarzı tight crop — hafif padding
+        pad = int(0.15 * min(w, h))
+        x1 = max(0, x - pad)
+        y1 = max(0, y - pad)
+        x2 = min(frame.shape[1], x + w + pad)
+        y2 = min(frame.shape[0], y + h + pad)
+        face_bgr = frame[y1:y2, x1:x2]
+        face_rgb = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2RGB)
+        crops.append(Image.fromarray(face_rgb))
+    return crops
 
-    emotion_counts = {name: 0 for name in class_names}
-    frame_count = 0
+# ======================
+# BELİRLİ ZAMAN ARALIĞINDA YÜZ DUYGUSUNU AL
+# Soft voting: prob toplamı → daha kararlı sonuç
+# ======================
+def get_face_emotion_in_range(cap, fps, start_sec, end_sec, face_model, class_names, face_cascade):
+    start_frame = int(start_sec * fps)
+    end_frame   = int(end_sec   * fps)
+
+    emotion_scores = {name: 0.0 for name in class_names}
+    face_found = False
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+
+    frame_idx = start_frame
+    sample_interval = max(1, int(fps / 3))  # saniyede ~3 frame
 
     with torch.no_grad():
-        while True:
+        while frame_idx <= end_frame:
             ret, frame = cap.read()
             if not ret:
                 break
 
-            if frame_count % 5 == 0:
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                faces = face_cascade.detectMultiScale(gray, 1.3, 5)
-
-                for (x, y, w, h) in faces:
-                    # Yüzü BGR → RGB PIL Image olarak al (ResNet RGB bekler)
-                    face_bgr = frame[y:y+h, x:x+w]
-                    face_rgb = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2RGB)
-                    face_pil = Image.fromarray(face_rgb)
-
-                    # Transform uygula
-                    tensor = face_transform(face_pil).unsqueeze(0)  # [1,3,224,224]
-
-                    # Tahmin
+            if (frame_idx - start_frame) % sample_interval == 0:
+                crops = detect_and_crop_face(frame, face_cascade)
+                for face_pil in crops:
+                    tensor  = face_transform(face_pil).unsqueeze(0)
                     outputs = face_model(tensor)
-                    pred_idx = outputs.argmax(dim=1).item()
-                    pred_class = class_names[pred_idx]
-                    emotion_counts[pred_class] += 1
+                    probs   = torch.softmax(outputs, dim=1)[0]
+                    for i, name in enumerate(class_names):
+                        emotion_scores[name] += probs[i].item()
+                    face_found = True
 
-            frame_count += 1
+            frame_idx += 1
 
-    cap.release()
-
-    total = sum(emotion_counts.values())
-    if total == 0:
+    if not face_found:
         return None, None
 
-    dominant = max(emotion_counts, key=emotion_counts.get)
-    return dominant, emotion_counts
+    total = sum(emotion_scores.values())
+    emotion_probs = {k: v / total for k, v in emotion_scores.items()}
+    dominant = max(emotion_probs, key=emotion_probs.get)
+    return dominant, emotion_probs
 
 # ======================
-# METİN ANALİZİ
+# VALENcE-AROUSAL UZAKLIĞINDAN TUTARLILIK SKORU
+# İki duygunun VA uzayındaki Öklid uzaklığı → 0-100 skor
+# Maksimum mümkün uzaklık: sqrt(4+4) ≈ 2.83
 # ======================
-def analyze_text(audio_path, whisper_model, text_emotion_pipeline):
-    if not os.path.exists(audio_path):
-        st.warning("Ses dosyası oluşturulamadı.")
-        return None, None
+def va_consistency_score(face_emotion, text_emotion):
+    fv, fa = FACE_VA.get(face_emotion, (0.0, 0.0))
+    tv, ta = TEXT_VA.get(text_emotion, (0.0, 0.0))
 
-    if os.path.getsize(audio_path) < 4096:
-        st.warning("Ses dosyası çok küçük.")
-        return None, None
+    distance = np.sqrt((fv - tv)**2 + (fa - ta)**2)
+    max_dist  = np.sqrt(8)  # teorik maksimum
+
+    score = max(0, 100 - (distance / max_dist) * 100)
+    return round(score, 1), distance
+
+# ======================
+# SEGMENT BAZLI ANALİZ
+# ======================
+def analyze_segments(video_path, whisper_model, text_pipeline, face_model, class_names):
+    # --- Ses çıkar ve transkript al ---
+    audio_path = extract_audio(video_path)
 
     try:
         import soundfile as sf
         audio_data, sr = sf.read(audio_path)
         if len(audio_data) / sr < 0.5:
             st.warning("Ses çok kısa.")
-            return None, None
+            return None
     except Exception as e:
         st.warning(f"Ses okunamadı: {e}")
-        return None, None
+        return None
 
-    try:
-        result = whisper_model.transcribe(audio_path)
-        text = result["text"]
-    except RuntimeError as e:
-        st.warning(f"Transkripsiyon başarısız: {e}")
-        return None, None
+    result = whisper_model.transcribe(audio_path, word_timestamps=False)
+    segments = result.get("segments", [])
 
-    if not text.strip():
-        return None, None
+    if os.path.exists(audio_path):
+        os.remove(audio_path)
 
-    emotion_result = text_emotion_pipeline(text[:512])[0]
-    return text, emotion_result['label'].lower()
+    if not segments:
+        st.warning("Transkript segmenti bulunamadı.")
+        return None
+
+    # --- Video için cap ve fps ---
+    cap = cv2.VideoCapture(video_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    face_cascade = cv2.CascadeClassifier(
+        cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+    )
+
+    segment_results = []
+
+    progress = st.progress(0)
+    status   = st.empty()
+
+    for i, seg in enumerate(segments):
+        start = seg["start"]
+        end   = seg["end"]
+        text  = seg["text"].strip()
+
+        if not text:
+            continue
+
+        status.text(f"Segment {i+1}/{len(segments)} analiz ediliyor... ({start:.1f}s - {end:.1f}s)")
+        progress.progress((i + 1) / len(segments))
+
+        # Metin duygusu
+        try:
+            text_result   = text_pipeline(text[:512])[0]
+            text_emotion  = text_result["label"].lower()
+            text_conf     = text_result["score"]
+        except Exception:
+            text_emotion  = "neutral"
+            text_conf     = 0.0
+
+        # Yüz duygusu (o zaman aralığındaki frame'ler)
+        face_emotion, face_probs = get_face_emotion_in_range(
+            cap, fps, start, end, face_model, class_names, face_cascade
+        )
+
+        if face_emotion is None:
+            face_emotion = "neutral"
+            face_probs   = {name: 0.0 for name in class_names}
+            face_probs["neutral"] = 1.0
+
+        # Tutarlılık skoru
+        score, distance = va_consistency_score(face_emotion, text_emotion)
+
+        segment_results.append({
+            "start":        start,
+            "end":          end,
+            "text":         text,
+            "face_emotion": face_emotion,
+            "face_probs":   face_probs,
+            "text_emotion": text_emotion,
+            "text_conf":    text_conf,
+            "score":        score,
+            "distance":     distance,
+        })
+
+    cap.release()
+    progress.empty()
+    status.empty()
+
+    return segment_results
 
 # ======================
-# SKOR
+# GENEL SKOR HESAPLA
 # ======================
-def calculate_consistency(face_emotion, text_emotion):
-    face_val = EMOTION_VALENCE.get(face_emotion, "neutral")
-    text_val = TEXT_VALENCE.get(text_emotion, "neutral")
+def compute_overall_score(segment_results):
+    if not segment_results:
+        return 0.0
 
-    if face_val == text_val:
-        score = 90
-    elif "neutral" in [face_val, text_val]:
-        score = 60
+    # Segment uzunluğuna göre ağırlıklı ortalama
+    total_weight = 0.0
+    weighted_sum = 0.0
+    for seg in segment_results:
+        weight = seg["end"] - seg["start"]
+        weighted_sum += seg["score"] * weight
+        total_weight += weight
+
+    if total_weight == 0:
+        return 0.0
+
+    return round(weighted_sum / total_weight, 1)
+
+# ======================
+# RENK — skor → renk
+# ======================
+def score_color(score):
+    if score >= 70:
+        return "#2ecc71"   # yeşil
+    elif score >= 40:
+        return "#f39c12"   # turuncu
     else:
-        score = 15
-
-    return score, face_val, text_val
+        return "#e74c3c"   # kırmızı
 
 # ======================
 # UI
 # ======================
 st.title("🎭 Duygu Tutarlılık Analizi")
+st.caption("Video'daki yüz ifadesi ile konuşma metninin duygusal tutarlılığını segment bazlı analiz eder.")
 
 tab1, tab2 = st.tabs(["📁 Video Yükle", "🎥 YouTube"])
 
@@ -230,8 +372,9 @@ with tab1:
 
 with tab2:
     url = st.text_input("YouTube URL")
-    if st.button("Analiz Et"):
-        video_path = download_youtube(url)
+    if st.button("İndir ve Analiz Et"):
+        with st.spinner("Video indiriliyor..."):
+            video_path = download_youtube(url)
 
 # ======================
 # ANA AKIŞ
@@ -241,53 +384,130 @@ if video_path:
         st.error("Video bulunamadı!")
         st.stop()
 
-    # 3 değer unpack et (face_model, class_names, whisper, text_emotion)
     face_model, class_names, whisper_model, text_emotion_pipe = load_models()
 
-    col1, col2 = st.columns(2)
+    st.divider()
+    st.subheader("🔍 Analiz Yapılıyor...")
 
-    with col1:
-        with st.spinner("Yüz analiz ediliyor..."):
-            face_emotion, face_counts = analyze_face(video_path, face_model, class_names)
+    segment_results = analyze_segments(
+        video_path, whisper_model, text_emotion_pipe, face_model, class_names
+    )
 
-    with col2:
-        with st.spinner("Ses analiz ediliyor..."):
-            audio_path = extract_audio(video_path)
-            transcript, text_emotion_result = analyze_text(
-                audio_path, whisper_model, text_emotion_pipe
-            )
-            if os.path.exists(audio_path):
-                os.remove(audio_path)
+    if not segment_results:
+        st.error("Analiz tamamlanamadı. Videoda ses veya yüz bulunamadı.")
+        st.stop()
+
+    overall = compute_overall_score(segment_results)
 
     st.divider()
 
-    if face_emotion and text_emotion_result:
-        score, face_val, text_val = calculate_consistency(face_emotion, text_emotion_result)
+    # --- Genel Skor ---
+    st.subheader("🎯 Genel Tutarlılık Skoru")
+    col_score, col_info = st.columns([1, 2])
 
-        st.subheader("🎯 Tutarlılık Skoru")
-        st.progress(score / 100)
-        st.write(f"Skor: **{score}%**")
+    with col_score:
+        color = score_color(overall)
+        st.markdown(
+            f"""
+            <div style="
+                background: {color}22;
+                border: 3px solid {color};
+                border-radius: 16px;
+                padding: 24px;
+                text-align: center;
+            ">
+                <div style="font-size: 3rem; font-weight: 800; color: {color};">
+                    {overall}%
+                </div>
+                <div style="font-size: 0.9rem; color: #888; margin-top: 4px;">
+                    Tutarlılık Skoru
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 
-        col1, col2 = st.columns(2)
-        with col1:
-            st.metric("Yüz Duygu", face_emotion)
-            st.caption(face_val)
-        with col2:
-            st.metric("Metin Duygu", text_emotion_result)
-            st.caption(text_val)
+    with col_info:
+        consistent   = sum(1 for s in segment_results if s["score"] >= 70)
+        inconsistent = sum(1 for s in segment_results if s["score"] <  40)
+        mixed        = len(segment_results) - consistent - inconsistent
 
-        if transcript:
-            with st.expander("📝 Transkript"):
-                st.write(transcript)
+        st.metric("Toplam Segment",   len(segment_results))
+        st.metric("✅ Tutarlı",       consistent,   help="Skor ≥ 70")
+        st.metric("⚠️ Karışık",      mixed,         help="40 ≤ Skor < 70")
+        st.metric("❌ Tutarsız",      inconsistent,  help="Skor < 40")
 
-        if face_counts:
-            with st.expander("📊 Yüz Duygu Dağılımı"):
-                total = sum(face_counts.values())
-                for k, v in sorted(face_counts.items(), key=lambda x: -x[1]):
-                    if total > 0:
-                        st.write(f"{k}: {(v/total)*100:.1f}%")
-    else:
-        if not face_emotion:
-            st.warning("⚠️ Videoda yüz tespit edilemedi.")
-        if not text_emotion_result:
-            st.warning("⚠️ Ses analiz edilemedi.")
+    st.divider()
+
+    # --- Segment Detayları ---
+    st.subheader("📋 Segment Bazlı Analiz")
+
+    for i, seg in enumerate(segment_results):
+        sc    = seg["score"]
+        color = score_color(sc)
+
+        with st.expander(
+            f"[{seg['start']:.1f}s – {seg['end']:.1f}s]  "
+            f"Yüz: **{seg['face_emotion']}** | "
+            f"Metin: **{seg['text_emotion']}** | "
+            f"Skor: **{sc}%**",
+            expanded=(sc < 40)   # tutarsız segmentler açık başlar
+        ):
+            col1, col2, col3 = st.columns(3)
+
+            with col1:
+                st.markdown("**💬 Metin**")
+                st.write(seg["text"])
+                st.caption(f"Duygu: `{seg['text_emotion']}` ({seg['text_conf']*100:.0f}% güven)")
+
+            with col2:
+                st.markdown("**😐 Yüz İfadesi**")
+                st.metric("Dominant", seg["face_emotion"])
+                # Top 3 yüz duygusu
+                top3 = sorted(
+                    seg["face_probs"].items(),
+                    key=lambda x: -x[1]
+                )[:3]
+                for emotion, prob in top3:
+                    st.caption(f"{emotion}: {prob*100:.1f}%")
+
+            with col3:
+                st.markdown("**🎯 Tutarlılık**")
+                st.markdown(
+                    f"""
+                    <div style="
+                        background: {color}22;
+                        border-left: 4px solid {color};
+                        border-radius: 8px;
+                        padding: 12px 16px;
+                        font-size: 1.8rem;
+                        font-weight: 700;
+                        color: {color};
+                    ">{sc}%</div>
+                    """,
+                    unsafe_allow_html=True
+                )
+                st.caption(f"VA uzaklığı: {seg['distance']:.3f}")
+
+    st.divider()
+
+    # --- Zaman Serisi Grafik ---
+    st.subheader("📈 Tutarlılık Zaman Serisi")
+
+    times  = [f"{s['start']:.1f}s" for s in segment_results]
+    scores = [s["score"] for s in segment_results]
+
+    chart_data = {"Segment": times, "Skor": scores}
+    st.line_chart(
+        data={"Tutarlılık Skoru (%)": scores},
+        use_container_width=True,
+        height=200
+    )
+
+    # --- Tam Transkript ---
+    with st.expander("📝 Tam Transkript"):
+        for seg in segment_results:
+            st.markdown(
+                f"`{seg['start']:.1f}s` **{seg['text']}**  "
+                f"→ metin: `{seg['text_emotion']}` | yüz: `{seg['face_emotion']}`"
+            )
